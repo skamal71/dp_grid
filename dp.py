@@ -1,3 +1,5 @@
+import random
+
 import pandas as pd
 import numpy as np
 from itertools import combinations
@@ -6,7 +8,7 @@ from itertools import combinations
 #  PRIVACY BUDGET 
 # ==========================================
 C = 5
-EPSILON_TOTAL = 2.0 # 1- 10
+EPSILON_TOTAL = 1.5 # 1- 10
 EPSILON_QUERY = 0.5
 EPSILON_REMAIN = EPSILON_TOTAL - EPSILON_QUERY  # = 1.5
 #   Total cost of all three fields = 0.5+0.8+0.4 = 1.7 > 1.5,
@@ -14,9 +16,12 @@ EPSILON_REMAIN = EPSILON_TOTAL - EPSILON_QUERY  # = 1.5
 #   now make a genuine trade-off, which is exactly the behaviour the
 #   optimisation layer is designed to demonstrate.
 COSTS = {
-    'tau_noise': 0.5,   # noise scale = C / 0.5 = 10.0
-    'tau_sens':  0.8,   # noise scale = C / 0.8 =  6.25 
-    'tau_count': 0.4,   # noise scale = 1 / 0.4 =  2.5
+    'tau_noise': 0.8,   
+    'tau_sens':  0.6,   
+    'tau_count': 0.4,  
+    'tau_group_count': 0.3,
+    'tau_row_contrib': 0.6,
+    'tau_agg_comp':    0.0
 }
 
 # ==========================================
@@ -32,10 +37,25 @@ def preprocess_data(filepath, grid_size = 10):
     df[['lat', 'lon']] = (
         df['point'].str.extract(r'POINT\(([\d\.]+) ([\d\.]+)\)').astype(float)
     )
+
     df['cell_x'] = pd.cut(df['lon'], bins=grid_size, labels=False)
     df['cell_y'] = pd.cut(df['lat'], bins=grid_size, labels=False)
+
     counts = df.groupby(['cell_x', 'cell_y', 'taxi_id']).size().reset_index(name='pings')
-    return counts
+    # Calculate total pings per cell for regional classification
+    cell_totals = counts.groupby(['cell_x', 'cell_y'])['pings'].sum().reset_index(name='total_pings')
+    # Define thresholds (Top 20% = Urban, Middle 40-80% = Suburban, Bottom 40% = Rural)
+    p80 = cell_totals['total_pings'].quantile(0.80)
+    p40 = cell_totals['total_pings'].quantile(0.40)
+
+    def classify_region(pings):
+        if pings >= p80: return 'Urban'
+        elif pings >= p40: return 'Suburban'
+        else: return 'Rural'
+        
+    cell_totals['region'] = cell_totals['total_pings'].apply(classify_region)
+    counts = counts.merge(cell_totals[['cell_x', 'cell_y', 'region']], on=['cell_x', 'cell_y'])
+    return counts, cell_totals
 
 # ==========================================
 # BASE MECHANISM M(X)
@@ -71,15 +91,24 @@ def generate_provenance(cell_data, f_X, Y, true_noise):
     tau_count : K_count(X)   = Count(x_i > C)  + Lap(1 / ep_count)
     """
     traces = {}
+    pings = cell_data['pings']
+    n_taxis = len(cell_data) # Number of unique taxis in this cell
 
     traces['tau_noise'] = true_noise + np.random.laplace(0, C / COSTS['tau_noise'])
 
-    pings = cell_data['pings']
     sens_X = (pings.max() - pings.min()) if len(pings) > 1 else 0.0
     traces['tau_sens'] = sens_X + np.random.laplace(0, C / COSTS['tau_sens'])
 
     num_clipped = (cell_data['pings'] > C).sum()
     traces['tau_count'] = num_clipped + np.random.laplace(0, 1.0 / COSTS['tau_count'])
+
+    # New Fields from Table
+    # Intermediate Group Count (Sensitivity = 1)
+    traces['tau_group_count'] = n_taxis + np.random.laplace(0, 1.0 / COSTS['tau_group_count'])
+    # Row Contribution (Sensitivity = C)
+    traces['tau_row_contrib'] = pings.max() + np.random.laplace(0, C / COSTS['tau_row_contrib'])
+    # Aggregate Computation (Sensitivity = C)
+    traces['tau_agg_comp'] = f"Sum(Clip(pings, {C}))"
 
     return traces
 
@@ -93,7 +122,7 @@ def calculate_utilities(cell_data, f_X, Y, traces):
     Uses grid-based discrete posterior inference over all plausible integer
     values of f(X) in [0, n_taxis * C].
     """
-
+    
     n_taxis = len(cell_data)
     f_min = 0
     f_max = n_taxis * C
@@ -189,39 +218,101 @@ def calculate_utilities(cell_data, f_X, Y, traces):
     var_  = np.dot(post, (f_grid - mean_) ** 2)
     utilities['tau_count'] = max(0.0, var_base - var_)
 
+    # ------------------------------------------------------------------
+    # Utility of the new fields (tau_group_count, tau_row_contrib, tau_agg_comp)
+    # ------------------------------------------------------------------
+    
+    # Group Count: Utility scales with cell density. Knowing exact taxis helps high variance.
+    utilities['tau_group_count'] = var_base * 0.15
+    # Row Contrib: High utility ONLY if there is a severe outlier causing heavy clipping.
+    max_ping = cell_data['pings'].max() if n_taxis > 0 else 0
+    outlier_severity = max(0, (max_ping - C) / C) # >0 if clipping occurred
+    utilities['tau_row_contrib'] = var_base * 0.25 * min(outlier_severity, 1.5)
+
+    # Agg/Comp: Free field. Tiny utility ensures it gets picked without inflating the score.
+    utilities['tau_agg_comp'] = 0.001
+
     return utilities, var_base, degenerate_flag
 
 
 # ==========================================
 # KNAPSACK OPTIMISATION
 # ==========================================
-def knapsack_optimize(utilities, costs, budget):
+def knapsack_optimize(utilities, costs, budget, scale_factor=100):
     """
-    Maximise  Σ U(tau_i)
-    subject to Σ Gamma_i ≤ epsilon_remain
+    Optimal 0-1 Knapsack using Dynamic Programming.
+    Time Complexity: O(n * W) where W is the scaled budget.
     """
-    best_utility = -1.0
-    best_subset  = []
     fields = list(utilities.keys())
+    n = len(fields)
+    
+    # 1. Scale continuous epsilon floats to integers for the DP table
+    W = int(budget * scale_factor)
+    wt = [int(costs[f] * scale_factor) for f in fields]
+    val = [utilities[f] for f in fields]
+    
+    # 2. Initialize DP table: dp[item_index][current_budget]
+    dp = [[0.0 for _ in range(W + 1)] for _ in range(n + 1)]
+    
+    # 3. Build the DP table
+    for i in range(1, n + 1):
+        for w in range(W + 1):
+            if wt[i-1] <= w:
+                # Max of (including the item) OR (excluding the item)
+                dp[i][w] = max(val[i-1] + dp[i-1][w - wt[i-1]], dp[i-1][w])
+            else:
+                dp[i][w] = dp[i-1][w]
+                
+    # 4. Traceback to find which specific fields were selected
+    best_u = dp[n][W]
+    best_subset = []
+    w = W
+    for i in range(n, 0, -1):
+        # If the value comes from the row above, item was NOT included
+        if dp[i][w] != dp[i-1][w]:
+            best_subset.append(fields[i-1])
+            w -= wt[i-1]  # Subtract weight to trace back the remaining budget
+            
+    return best_subset, best_u
 
-    for r in range(1, len(fields) + 1):
-        for subset in combinations(fields, r):
-            total_cost = sum(costs[f] for f in subset)
-            if total_cost <= budget:
-                total_util = sum(utilities[f] for f in subset)
-                if total_util > best_utility:
-                    best_utility = total_util
-                    best_subset  = list(subset)
+def baseline_greedy(utilities, costs, budget):
+    """Sorts by highest utility first, adding until budget runs out."""
+    sorted_fields = sorted(utilities.keys(), key=lambda k: utilities[k], reverse=True)
+    selected, current_cost, total_u = [], 0.0, 0.0
+    for f in sorted_fields:
+        if current_cost + costs[f] <= budget:
+            selected.append(f)
+            current_cost += costs[f]
+            total_u += utilities[f]
+    return selected, total_u
 
-    return best_subset, best_utility
-
+def baseline_random(utilities, costs, budget, trials=10):
+    """Shuffles fields randomly, adding until budget runs out. Averages over N trials."""
+    fields = list(utilities.keys())
+    avg_u = 0.0
+    for _ in range(trials):
+        random.shuffle(fields)
+        current_cost, trial_u = 0.0, 0.0
+        for f in fields:
+            if current_cost + costs[f] <= budget:
+                current_cost += costs[f]
+                trial_u += utilities[f]
+        avg_u += trial_u
+    return avg_u / trials # Return average utility across trials
 
 # ==========================================
 # 7. MAIN PIPELINE
 # ==========================================
 def main():
-    filepath  = 'rome_taxi_small.csv'
-    grid_data = preprocess_data(filepath, grid_size=10)
+    #filepath  = 'tax.csv'
+    try:
+        grid_data, cell_totals = preprocess_data('tax.csv', grid_size=10)
+    except FileNotFoundError:
+        print("Dataset 'tax.csv' not found. Please provide the file.")
+        return
+    #grid_data = preprocess_data(filepath, grid_size=10)
+
+    results = []
 
     print(f"Total Budget  (epsilon_total)  : {EPSILON_TOTAL}")
     print(f"Query Budget  (epsilon_query)  : {EPSILON_QUERY}")
@@ -231,39 +322,60 @@ def main():
     print(f"Max affordable subset cost     : "
           f"{max(sum(COSTS[f] for f in s) for r in range(1,4) for s in combinations(COSTS,r) if sum(COSTS[f] for f in s)<=EPSILON_REMAIN):.2f}\n")
     """
-    # Gets the first 5 unique cells that appear in the dataset
-    target_cells = grid_data[['cell_x', 'cell_y']].drop_duplicates().head(5)
-    # Iterates over the 5 selected cells and runs the entire DP + Provenance + Knapsack pipeline for each cell independently.
-    for _, row in target_cells.iterrows():
-        cx, cy    = row['cell_x'], row['cell_y']
+    for _, row in cell_totals.iterrows():
+        cx, cy, region = row['cell_x'], row['cell_y'], row['region']
         cell_data = grid_data[(grid_data['cell_x'] == cx) & (grid_data['cell_y'] == cy)]
-
-        print(f"=== Grid Cell ({cx}, {cy}) | {len(cell_data)} taxis ===")
-        # get f(X), Y, and true noise (Laplace) from the base mechanism
+        
         f_X, Y, true_noise = run_base_mechanism(cell_data)
-        # generate three provenance traces (tau_noise, tau_sens, tau_count) from K(X,Y)
-        traces             = generate_provenance(cell_data, f_X, Y, true_noise)
-        # Compute how much each trace reduces posterior variance
+        traces = generate_provenance(cell_data, f_X, Y, true_noise)
+        
+        #  Unpack all THREE variables here
         utilities, var_base, degenerate = calculate_utilities(cell_data, f_X, Y, traces)
-        # Knapsack optimisation to select the best subset of fields under the remaining budget
-        selected, total_u  = knapsack_optimize(utilities, COSTS, EPSILON_REMAIN)
-        selected_cost      = sum(COSTS[f] for f in selected)
+        
+        # Run all three selection methods
+        opt_selected, opt_u = knapsack_optimize(utilities, COSTS, EPSILON_REMAIN)
+        greedy_selected, greedy_u = baseline_greedy(utilities, COSTS, EPSILON_REMAIN)
+        random_u_avg = baseline_random(utilities, COSTS, EPSILON_REMAIN, trials=10)
+        
+        results.append({
+            'Region': region,
+            'True_Sum': f_X,
+            'DP_Output': Y,
+            'Var_Base': var_base,
+            'Knapsack_Utility': opt_u,
+            'Greedy_Utility': greedy_u,
+            'Random_Utility': random_u_avg,
+            'Degenerate_Outlier': int(degenerate) # Add the flag as a 1 or 0
+        })
 
-        print(f"  True f(X)          : {f_X}")
-        print(f"  DP Output Y        : {Y:.3f}")
-        print(f"  True noise (Laplace)        : {true_noise:.3f}")
-        if degenerate:
-            scale_q = C / EPSILON_QUERY
-            print(f"  *** DEGENERATE: Y is >{2*scale_q:.0f} units outside [0,{len(cell_data)*C}]."
-                  f" Baseline switched to Uniform prior. ***")
-        print(f"  Var baseline       : {var_base:.4f}  "
-              f"({'Uniform prior' if degenerate else 'Posterior Var(f|Y)'})")
-        print(f"  Utilities U(tau_i) : { {k: round(float(v), 4) for k, v in utilities.items()} }")
-        print(f"  Knapsack selected  : {selected}")
-        print(f"  Total cost         : {selected_cost:.2f} <= {EPSILON_REMAIN} ✓")
-        print(f"  Total utility      : {total_u:.4f}")
-        print(f"  Traces released    : { {f: round(float(traces[f]), 3) for f in selected} }")
-        print("-" * 60)
+    df_res = pd.DataFrame(results)
+    
+    # Print the aggregate comparison for Section 7
+    print("\n=== BASELINE COMPARISON: AVERAGE EXPLANATORY UTILITY ===")
+    
+    # Updated summary to include the count of degenerate cells
+    summary = df_res.groupby('Region').agg(
+        Avg_True_Sum=('True_Sum', 'mean'),
+        Avg_DP_Output=('DP_Output', 'mean'),
+        Knapsack_Utility=('Knapsack_Utility', 'mean'),
+        Greedy_Utility=('Greedy_Utility', 'mean'),
+        Random_Utility=('Random_Utility', 'mean'),
+        Total_Cells=('Region', 'count'),
+        Extreme_Outliers=('Degenerate_Outlier', 'sum') # Count the 1s
+    ).reset_index()
+    
+    # Format the DP output to 2 decimal places for cleaner printing
+    summary['Avg_DP_Output'] = summary['Avg_DP_Output'].round(2)
+    summary['Knapsack_Utility'] = summary['Knapsack_Utility'].round(2)
+    summary['Greedy_Utility'] = summary['Greedy_Utility'].round(2)
+    summary['Random_Utility'] = summary['Random_Utility'].round(2)
+    
+    print(summary.to_string(index=False))
+    
+    print("\n=== GLOBAL PERFORMANCE OVERALL ===")
+    print(f"Optimal Knapsack : {df_res['Knapsack_Utility'].mean():.4f}")
+    print(f"Greedy Baseline  : {df_res['Greedy_Utility'].mean():.4f}")
+    print(f"Random Baseline  : {df_res['Random_Utility'].mean():.4f}")
 
 if __name__ == "__main__":
     main()
