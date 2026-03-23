@@ -16,4 +16,5 @@ build/
 
 # Environment variables (Sensitive Data)
 .env
-.csvtax.csv
+tax.csv
+.csv

@@ -2,6 +2,7 @@ import random
 
 import pandas as pd
 import numpy as np
+import time
 from itertools import combinations
 
 # ==========================================
@@ -219,17 +220,43 @@ def calculate_utilities(cell_data, f_X, Y, traces):
     utilities['tau_count'] = max(0.0, var_base - var_)
 
     # ------------------------------------------------------------------
-    # Utility of the new fields (tau_group_count, tau_row_contrib, tau_agg_comp)
+    # Utility tau_group_count
     # ------------------------------------------------------------------
+    # Estimate: if the sum is f_grid, how many unique taxis do we expect?
+    # We approximate by dividing the grid sum by the average ping rate of the cell.
+    avg_ping_est = max(1.0, Y / max(n_taxis, 1)) 
+    expected_groups = f_grid / avg_ping_est
+    scale_g = 1.0 / COSTS['tau_group_count']
     
-    # Group Count: Utility scales with cell density. Knowing exact taxis helps high variance.
-    utilities['tau_group_count'] = var_base * 0.15
-    # Row Contrib: High utility ONLY if there is a severe outlier causing heavy clipping.
-    max_ping = cell_data['pings'].max() if n_taxis > 0 else 0
-    outlier_severity = max(0, (max_ping - C) / C) # >0 if clipping occurred
-    utilities['tau_row_contrib'] = var_base * 0.25 * min(outlier_severity, 1.5)
+    log_ll_group = -np.abs(traces['tau_group_count'] - expected_groups) / scale_g
+    log_post = log_posterior_base + log_ll_group
+    log_post -= np.max(log_post)
+    post = np.exp(log_post); post /= post.sum()
+    mean_ = np.dot(post, f_grid)
+    var_  = np.dot(post, (f_grid - mean_) ** 2)
+    utilities['tau_group_count'] = max(0.0, var_base - var_)
 
-    # Agg/Comp: Free field. Tiny utility ensures it gets picked without inflating the score.
+    # ------------------------------------------------------------------
+    # Utility tau_row_contrib
+    # ------------------------------------------------------------------
+    # Estimate: what is the expected max ping if the sum is f_grid?
+    # If the sum is small, the max is bounded by the sum. If the sum is large, the max hits C.
+    expected_max = np.clip(f_grid, 0, C) 
+    scale_r = C / COSTS['tau_row_contrib']
+    
+    log_ll_row = -np.abs(traces['tau_row_contrib'] - expected_max) / scale_r
+    log_post = log_posterior_base + log_ll_row
+    log_post -= np.max(log_post)
+    post = np.exp(log_post); post /= post.sum()
+    mean_ = np.dot(post, f_grid)
+    var_  = np.dot(post, (f_grid - mean_) ** 2)
+    utilities['tau_row_contrib'] = max(0.0, var_base - var_)
+
+    # ------------------------------------------------------------------
+    # Utility tau_agg_comp
+    # ------------------------------------------------------------------
+    # This remains free config metadata (cost = 0.0). We assign a micro-utility 
+    # so the knapsack picks it up without altering the empirical scores.
     utilities['tau_agg_comp'] = 0.001
 
     return utilities, var_base, degenerate_flag
@@ -300,6 +327,93 @@ def baseline_random(utilities, costs, budget, trials=10):
         avg_u += trial_u
     return avg_u / trials # Return average utility across trials
 
+def run_budget_sweep(grid_data, cell_totals, costs):
+    """
+    Tests the algorithms across a range of available privacy budgets
+    to generate data for the Trade-off Line Graph.
+    """
+    print("\nRunning budget sweep for Privacy vs. Utility trade-off...")
+    budgets_to_test = [0.5, 0.8, 1.0, 1.3, 1.5, 1.8, 2.0, 2.5]
+    sweep_results = []
+
+    for _, row in cell_totals.iterrows():
+        cx, cy = row['cell_x'], row['cell_y']
+        cell_data = grid_data[(grid_data['cell_x'] == cx) & (grid_data['cell_y'] == cy)]
+        
+        # 1. Generate base mechanisms (only need to do this once per cell)
+        f_X, Y, true_noise = run_base_mechanism(cell_data)
+        traces = generate_provenance(cell_data, f_X, Y, true_noise)
+        utilities, _, _ = calculate_utilities(cell_data, f_X, Y, traces)
+        
+        # 2. Test this cell against every budget level
+        for b in budgets_to_test:
+            _, opt_u = knapsack_optimize(utilities, costs, b)
+            _, greedy_u = baseline_greedy(utilities, costs, b)
+            random_u = baseline_random(utilities, costs, b, trials=5)
+            
+            sweep_results.append({
+                'Budget': b,
+                'Knapsack': opt_u,
+                'Greedy': greedy_u,
+                'Random': random_u
+            })
+
+    # Average the utilities across all cells for each budget level
+    df_sweep = pd.DataFrame(sweep_results)
+    summary_sweep = df_sweep.groupby('Budget').mean().reset_index()
+    
+    # Save to a new CSV for the plotting script
+    summary_sweep.to_csv('budget_sweep_results.csv', index=False)
+    print("Sweep complete! Saved to 'budget_sweep_results.csv'")
+
+# ==========================================
+# SCALABILITY & RUNTIME ANALYSIS
+# ==========================================
+def run_scalability_test(filepath, costs, budget):
+    """
+    Tests computation time across increasing grid sizes to prove scalability.
+    Breaks down time into Preprocessing vs. DP/Knapsack execution.
+    """
+    print("\n=== RUNNING SCALABILITY & RUNTIME ANALYSIS ===")
+    grid_sizes = [5, 10, 15, 20]
+    scale_results = []
+
+    for g in grid_sizes:
+        print(f"Testing {g}x{g} grid...")
+        
+        # Track Preprocessing Time
+        t0 = time.time()
+        grid_data, cell_totals = preprocess_data(filepath, grid_size=g)
+        t_prep = time.time() - t0
+
+        # Track DP & Optimization Time
+        t1 = time.time()
+        for _, row in cell_totals.iterrows():
+            cx, cy = row['cell_x'], row['cell_y']
+            cell_data = grid_data[(grid_data['cell_x'] == cx) & (grid_data['cell_y'] == cy)]
+            
+            f_X, Y, true_noise = run_base_mechanism(cell_data)
+            traces = generate_provenance(cell_data, f_X, Y, true_noise)
+            utilities, _, _ = calculate_utilities(cell_data, f_X, Y, traces)
+            knapsack_optimize(utilities, costs, budget)
+            
+        t_dp = time.time() - t1
+
+        scale_results.append({
+            'Grid_Size': f"{g}x{g}",
+            'Total_Cells': len(cell_totals),
+            'Preprocessing_Time_sec': round(t_prep, 4),
+            'DP_and_Knapsack_Time_sec': round(t_dp, 4),
+            'Total_Time_sec': round(t_prep + t_dp, 4)
+        })
+
+    df_scale = pd.DataFrame(scale_results)
+    df_scale.to_csv('scalability_results.csv', index=False)
+    
+    print("\nScalability Results:")
+    print(df_scale.to_string(index=False))
+    print("Saved -> 'scalability_results.csv'")
+
 # ==========================================
 # 7. MAIN PIPELINE
 # ==========================================
@@ -337,6 +451,13 @@ def main():
         greedy_selected, greedy_u = baseline_greedy(utilities, COSTS, EPSILON_REMAIN)
         random_u_avg = baseline_random(utilities, COSTS, EPSILON_REMAIN, trials=10)
         
+        # Unconstrained Baseline (Ignores budget, buys everything)
+        unconstrained_u = sum(utilities.values())
+
+        # Track the Privacy Budget Consumed and Number of Fields for Knapsack
+        opt_cost = sum(COSTS[f] for f in opt_selected)
+        opt_num_fields = len(opt_selected)
+        
         results.append({
             'Region': region,
             'True_Sum': f_X,
@@ -345,7 +466,10 @@ def main():
             'Knapsack_Utility': opt_u,
             'Greedy_Utility': greedy_u,
             'Random_Utility': random_u_avg,
-            'Degenerate_Outlier': int(degenerate) # Add the flag as a 1 or 0
+            'Unconstrained_Utility': unconstrained_u, # Added
+            'Knapsack_Cost': opt_cost,                # Added
+            'Knapsack_Fields_Count': opt_num_fields,  # Added
+            'Degenerate_Outlier': int(degenerate) 
         })
 
     df_res = pd.DataFrame(results)
@@ -376,6 +500,15 @@ def main():
     print(f"Optimal Knapsack : {df_res['Knapsack_Utility'].mean():.4f}")
     print(f"Greedy Baseline  : {df_res['Greedy_Utility'].mean():.4f}")
     print(f"Random Baseline  : {df_res['Random_Utility'].mean():.4f}")
+
+    df_res.to_csv('experiment_results.csv', index=False)
+    print("\nResults saved to 'experiment_results.csv'")
+
+    # Run the budget sweep to generate data for Plot 3
+    run_budget_sweep(grid_data, cell_totals, COSTS)
+    
+    # Run the scalability test
+    run_scalability_test('tax.csv', COSTS, EPSILON_REMAIN)
 
 if __name__ == "__main__":
     main()
