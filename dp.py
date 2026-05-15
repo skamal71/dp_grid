@@ -1,8 +1,9 @@
 import random
-
+import scipy.stats as st
 import pandas as pd
 import numpy as np
 import time
+from cell_dumper import CellDumper
 from itertools import combinations
 
 # ==========================================
@@ -11,10 +12,10 @@ from itertools import combinations
 C = 5
 EPSILON_TOTAL = 1.5 # 1- 10
 EPSILON_QUERY = 0.5
-EPSILON_REMAIN = EPSILON_TOTAL - EPSILON_QUERY  # = 1.5
-#   Total cost of all three fields = 0.5+0.8+0.4 = 1.7 > 1.5,
-#   so the Knapsack can no longer afford all three simultaneously — it must
-#   now make a genuine trade-off, which is exactly the behaviour the
+EPSILON_REMAIN = EPSILON_TOTAL - EPSILON_QUERY  # = 1.0
+#   Total cost of all six fields = 0.8+0.6+0.4+0.3+0.6+0.0 = 2.7 > 1.0,
+#   so the Knapsack cannot afford all fields simultaneously — it must
+#   make a genuine trade-off, which is exactly the behaviour the
 #   optimisation layer is designed to demonstrate.
 COSTS = {
     'tau_noise': 0.8,   
@@ -87,28 +88,39 @@ def run_base_mechanism(cell_data):
 # ==========================================
 def generate_provenance(cell_data, f_X, Y, true_noise):
     """
-    tau_noise : K_noise(X,Y) = (Y - f(X)) + Lap(C / ep_noise)
-    tau_sens  : K_sens(X)    = (max(X)-min(X)) + Lap(C / ep_sens)
-    tau_count : K_count(X)   = Count(x_i > C)  + Lap(1 / ep_count)
+    Generates all six candidate provenance fields.
+    
+    tau_agg_comp   : config string (zero cost)
+    tau_noise      : K_noise(X,Y)  = (Y - f(X)) + Lap(C / Gamma_noise)
+    tau_sens       : K_sens(X)     = (max-min of clipped pings) + Lap(C / Gamma_sens)
+    tau_count      : K_count(X)    = Count(x_i > C) + Lap(1 / Gamma_count)
+    tau_group_count: K_group(X)    = UniqueGroups(X) + Lap(1 / Gamma_group)
+    tau_row_contrib: K_row(X)      = clip(max(x_i), 0, C) + Lap(C / Gamma_row)
     """
     traces = {}
     pings = cell_data['pings']
+    clipped_pings = pings.clip(upper=C)
     n_taxis = len(cell_data) # Number of unique taxis in this cell
 
     traces['tau_noise'] = true_noise + np.random.laplace(0, C / COSTS['tau_noise'])
 
-    sens_X = (pings.max() - pings.min()) if len(pings) > 1 else 0.0
+    # True sensitivity: computed on CLIPPED pings to match paper (§5.2, §6.2.1)
+    sens_X = (clipped_pings.max() - clipped_pings.min()) if len(clipped_pings) > 1 else 0.0
     traces['tau_sens'] = sens_X + np.random.laplace(0, C / COSTS['tau_sens'])
 
-    num_clipped = (cell_data['pings'] > C).sum()
+    # Clipping count: strict > C (records actually truncated by clipping)
+    num_clipped = (pings > C).sum()
     traces['tau_count'] = num_clipped + np.random.laplace(0, 1.0 / COSTS['tau_count'])
 
-    # New Fields from Table
     # Intermediate Group Count (Sensitivity = 1)
     traces['tau_group_count'] = n_taxis + np.random.laplace(0, 1.0 / COSTS['tau_group_count'])
-    # Row Contribution (Sensitivity = C)
-    traces['tau_row_contrib'] = pings.max() + np.random.laplace(0, C / COSTS['tau_row_contrib'])
-    # Aggregate Computation (Sensitivity = C)
+    
+    # Row Contribution: max entity contribution AFTER bounding to [0, C]
+    raw_max = pings.max() if len(pings) > 0 else 0
+    clipped_max = np.clip(raw_max, 0, C)
+    traces['tau_row_contrib'] = clipped_max + np.random.laplace(0, C / COSTS['tau_row_contrib'])
+    
+    # Aggregation Composition: static query structure (zero cost)
     traces['tau_agg_comp'] = f"Sum(Clip(pings, {C}))"
 
     return traces
@@ -303,8 +315,10 @@ def knapsack_optimize(utilities, costs, budget, scale_factor=100):
     return best_subset, best_u
 
 def baseline_greedy(utilities, costs, budget):
-    """Sorts by highest utility first, adding until budget runs out."""
-    sorted_fields = sorted(utilities.keys(), key=lambda k: utilities[k], reverse=True)
+    """Sorts by utility-to-cost ratio"""
+    sorted_fields = sorted(utilities.keys(), 
+                           key=lambda k: utilities[k] / (costs[k] + 1e-9), 
+                           reverse=True)
     selected, current_cost, total_u = [], 0.0, 0.0
     for f in sorted_fields:
         if current_cost + costs[f] <= budget:
@@ -369,10 +383,12 @@ def run_budget_sweep(grid_data, cell_totals, costs):
 # ==========================================
 # SCALABILITY & RUNTIME ANALYSIS
 # ==========================================
+import time
+
 def run_scalability_test(filepath, costs, budget):
     """
-    Tests computation time across increasing grid sizes to prove scalability.
-    Breaks down time into Preprocessing vs. DP/Knapsack execution.
+    Tests computation time across increasing grid sizes.
+    Directly compares Traditional DP vs. the complete Proposed Framework (Prov + Utility + Knapsack).
     """
     print("\n=== RUNNING SCALABILITY & RUNTIME ANALYSIS ===")
     grid_sizes = [5, 10, 15, 20]
@@ -381,30 +397,33 @@ def run_scalability_test(filepath, costs, budget):
     for g in grid_sizes:
         print(f"Testing {g}x{g} grid...")
         
-        # Track Preprocessing Time
-        t0 = time.time()
+        # Preprocessing (Not timed for algorithm benchmark)
         grid_data, cell_totals = preprocess_data(filepath, grid_size=g)
-        t_prep = time.time() - t0
 
-        # Track DP & Optimization Time
-        t1 = time.time()
+        t_traditional = 0.0
+        t_proposed = 0.0
+
         for _, row in cell_totals.iterrows():
             cx, cy = row['cell_x'], row['cell_y']
             cell_data = grid_data[(grid_data['cell_x'] == cx) & (grid_data['cell_y'] == cy)]
             
+            # 1. Traditional DP Time
+            t0 = time.perf_counter()
             f_X, Y, true_noise = run_base_mechanism(cell_data)
+            t_traditional += (time.perf_counter() - t0)
+            
+            # 2. Proposed Framework Time (Provenance + Utility + Knapsack)
+            t1 = time.perf_counter()
             traces = generate_provenance(cell_data, f_X, Y, true_noise)
             utilities, _, _ = calculate_utilities(cell_data, f_X, Y, traces)
             knapsack_optimize(utilities, costs, budget)
-            
-        t_dp = time.time() - t1
+            t_proposed += (time.perf_counter() - t1)
 
         scale_results.append({
             'Grid_Size': f"{g}x{g}",
             'Total_Cells': len(cell_totals),
-            'Preprocessing_Time_sec': round(t_prep, 4),
-            'DP_and_Knapsack_Time_sec': round(t_dp, 4),
-            'Total_Time_sec': round(t_prep + t_dp, 4)
+            'Traditional_DP_sec': round(t_traditional, 5),
+            'Proposed_Framework_sec': round(t_proposed, 5)
         })
 
     df_scale = pd.DataFrame(scale_results)
@@ -413,7 +432,6 @@ def run_scalability_test(filepath, costs, budget):
     print("\nScalability Results:")
     print(df_scale.to_string(index=False))
     print("Saved -> 'scalability_results.csv'")
-
 # ==========================================
 # 7. MAIN PIPELINE
 # ==========================================
@@ -427,6 +445,7 @@ def main():
     #grid_data = preprocess_data(filepath, grid_size=10)
 
     results = []
+    cell_dumper = CellDumper()    # Collects (U_i, Γ_i) for the LLM experiment
 
     print(f"Total Budget  (epsilon_total)  : {EPSILON_TOTAL}")
     print(f"Query Budget  (epsilon_query)  : {EPSILON_QUERY}")
@@ -440,69 +459,117 @@ def main():
         cx, cy, region = row['cell_x'], row['cell_y'], row['region']
         cell_data = grid_data[(grid_data['cell_x'] == cx) & (grid_data['cell_y'] == cy)]
         
-        f_X, Y, true_noise = run_base_mechanism(cell_data)
-        traces = generate_provenance(cell_data, f_X, Y, true_noise)
+        # 30 independent stochastic trials per cell
+        trials = 30
+        k_scores, g_scores, r_scores, base_vars, dp_outputs = [], [], [], [], []
+        k_costs, k_counts, g_costs, g_counts, unconstrained_scores = [], [], [], [], []
         
-        #  Unpack all THREE variables here
-        utilities, var_base, degenerate = calculate_utilities(cell_data, f_X, Y, traces)
+        # To record the true sum (which doesn't change across trials)
+        f_X, _, _ = run_base_mechanism(cell_data)
         
-        # Run all three selection methods
-        opt_selected, opt_u = knapsack_optimize(utilities, COSTS, EPSILON_REMAIN)
-        greedy_selected, greedy_u = baseline_greedy(utilities, COSTS, EPSILON_REMAIN)
-        random_u_avg = baseline_random(utilities, COSTS, EPSILON_REMAIN, trials=10)
+        degenerate_count = 0
         
-        # Unconstrained Baseline (Ignores budget, buys everything)
-        unconstrained_u = sum(utilities.values())
+        for _ in range(trials):
+            # 1. Generate fresh noise and traces for this trial
+            _, Y, true_noise = run_base_mechanism(cell_data)
+            traces = generate_provenance(cell_data, f_X, Y, true_noise)
+            utilities, var_base, degenerate = calculate_utilities(cell_data, f_X, Y, traces)
+            
+            # 2. Run optimizers
+            opt_selected, opt_u = knapsack_optimize(utilities, COSTS, EPSILON_REMAIN)
+            greedy_selected, greedy_u = baseline_greedy(utilities, COSTS, EPSILON_REMAIN)
+            # Run random for 1 trial here since we are already inside a 30-trial loop
+            rand_u = baseline_random(utilities, COSTS, EPSILON_REMAIN, trials=1)
+            
+            # 3. Store metrics for this trial
+            k_scores.append(opt_u)
+            g_scores.append(greedy_u)
+            r_scores.append(rand_u)
+            unconstrained_scores.append(sum(utilities.values()))
+            base_vars.append(var_base)
+            dp_outputs.append(Y)
+            k_costs.append(sum(COSTS[f] for f in opt_selected))
+            k_counts.append(len(opt_selected))
+            g_costs.append(sum(COSTS[f] for f in greedy_selected))
+            g_counts.append(len(greedy_selected))
+            if degenerate: degenerate_count += 1
 
-        # Track the Privacy Budget Consumed and Number of Fields for Knapsack
-        opt_cost = sum(COSTS[f] for f in opt_selected)
-        opt_num_fields = len(opt_selected)
-        
         results.append({
             'Region': region,
             'True_Sum': f_X,
-            'DP_Output': Y,
-            'Var_Base': var_base,
-            'Knapsack_Utility': opt_u,
-            'Greedy_Utility': greedy_u,
-            'Random_Utility': random_u_avg,
-            'Unconstrained_Utility': unconstrained_u, # Added
-            'Knapsack_Cost': opt_cost,                # Added
-            'Knapsack_Fields_Count': opt_num_fields,  # Added
-            'Degenerate_Outlier': int(degenerate) 
+            'DP_Output_Mean': np.mean(dp_outputs),
+            'Var_Base_Mean': np.mean(base_vars),
+            'Traditional_DP_Utility': 0.0,  # No provenance => no variance reduction by definition
+            'Knapsack_Mean': np.mean(k_scores),
+            'Knapsack_SEM': st.sem(k_scores),
+            'Greedy_Mean': np.mean(g_scores),
+            'Greedy_SEM': st.sem(g_scores),
+            'Random_Mean': np.mean(r_scores),
+            'Random_SEM': st.sem(r_scores),
+            'Unconstrained_Mean': np.mean(unconstrained_scores),
+            'Knapsack_Cost_Mean': np.mean(k_costs),
+            'Knapsack_Fields_Mean': np.mean(k_counts),
+            'Greedy_Cost_Mean': np.mean(g_costs),
+            'Greedy_Fields_Mean': np.mean(g_counts),
+            'Degenerate_Outlier_Count': degenerate_count 
         })
-
+        cell_dumper.add_cell(
+            cell_id=f"r{cx}c{cy}",
+            region=region,
+            epsilon_remain=EPSILON_REMAIN,
+            utilities=utilities,    # already a dict in the right shape
+            gammas=COSTS,           # your existing COSTS dict matches DEFAULT_GAMMAS
+        )
     df_res = pd.DataFrame(results)
     
     # Print the aggregate comparison for Section 7
     print("\n=== BASELINE COMPARISON: AVERAGE EXPLANATORY UTILITY ===")
     
-    # Updated summary to include the count of degenerate cells
+    # Updated summary 
     summary = df_res.groupby('Region').agg(
         Avg_True_Sum=('True_Sum', 'mean'),
-        Avg_DP_Output=('DP_Output', 'mean'),
-        Knapsack_Utility=('Knapsack_Utility', 'mean'),
-        Greedy_Utility=('Greedy_Utility', 'mean'),
-        Random_Utility=('Random_Utility', 'mean'),
+        Avg_DP_Output=('DP_Output_Mean', 'mean'),
+        Avg_Var_Base=('Var_Base_Mean', 'mean'),
+        Traditional_DP_Utility=('Traditional_DP_Utility', 'mean'),  # always 0
+        Knapsack_Utility=('Knapsack_Mean', 'mean'),
+        Greedy_Utility=('Greedy_Mean', 'mean'),
+        Random_Utility=('Random_Mean', 'mean'),
         Total_Cells=('Region', 'count'),
-        Extreme_Outliers=('Degenerate_Outlier', 'sum') # Count the 1s
+        Extreme_Outliers=('Degenerate_Outlier_Count', 'sum')
     ).reset_index()
     
     # Format the DP output to 2 decimal places for cleaner printing
     summary['Avg_DP_Output'] = summary['Avg_DP_Output'].round(2)
+    summary['Avg_Var_Base'] = summary['Avg_Var_Base'].round(2)
     summary['Knapsack_Utility'] = summary['Knapsack_Utility'].round(2)
     summary['Greedy_Utility'] = summary['Greedy_Utility'].round(2)
     summary['Random_Utility'] = summary['Random_Utility'].round(2)
     
     print(summary.to_string(index=False))
     
+    # Print table-ready format with ± SEM for the paper
+    print("\n=== TABLE FOR PAPER (with ± SEM across cells per region) ===")
+    for region in ['Rural', 'Suburban', 'Urban']:
+        dr = df_res[df_res['Region'] == region]
+        n = len(dr)
+        print(f"{region:10s} & {n} "
+              f"& {dr['True_Sum'].mean():.2f} "
+              f"& {dr['DP_Output_Mean'].mean():.2f} "
+              f"& {dr['Var_Base_Mean'].mean():.2f} "
+              f"& 0 "
+              f"& ${dr['Random_Mean'].mean():.2f} \\pm {st.sem(dr['Random_Mean']):.2f}$ "
+              f"& ${dr['Greedy_Mean'].mean():.2f} \\pm {st.sem(dr['Greedy_Mean']):.2f}$ "
+              f"& ${dr['Knapsack_Mean'].mean():.2f} \\pm {st.sem(dr['Knapsack_Mean']):.2f}$ \\\\")
+    
     print("\n=== GLOBAL PERFORMANCE OVERALL ===")
-    print(f"Optimal Knapsack : {df_res['Knapsack_Utility'].mean():.4f}")
-    print(f"Greedy Baseline  : {df_res['Greedy_Utility'].mean():.4f}")
-    print(f"Random Baseline  : {df_res['Random_Utility'].mean():.4f}")
+    print(f"Traditional DP   : 0.0000 (no provenance released)")
+    print(f"Random Baseline  : {df_res['Random_Mean'].mean():.4f}")
+    print(f"Greedy Selector  : {df_res['Greedy_Mean'].mean():.4f}")
+    print(f"Knapsack Selector: {df_res['Knapsack_Mean'].mean():.4f}")
 
     df_res.to_csv('experiment_results.csv', index=False)
     print("\nResults saved to 'experiment_results.csv'")
+    cell_dumper.dump('ai_vs_knapsack/data/cells_real.json')
 
     # Run the budget sweep to generate data for Plot 3
     run_budget_sweep(grid_data, cell_totals, COSTS)
